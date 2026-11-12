@@ -1,0 +1,7 @@
+streamlit>=1.50,<2
+altair>=5,<7
+pillow
+numpy
+opencv-python-headless>=4.8
+scipy>=1.11
+scikit-image>=0.24
