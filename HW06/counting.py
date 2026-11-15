@@ -14,8 +14,9 @@ from small_objects import EdgeRefinement, refine_small_objects
 
 from segmentation import (
     AUTO, AUTO_CHANNEL, COLOR, DARK_SURFACE_MARKS, FIXED_CHANNEL_MODES, GRAY, LEAF_COMBINED, LEAVES,
-    LOW_CONTRAST, MEDIAN, OTSU_COLOR, ROAD_LEAVES, SMALL_LEAVES, fine_leaf_regions, foreground_mask,
-    dark_surface_marks, road_leaf_mask, select_channel, small_leaf_mask, smooth,
+    LOW_CONTRAST, MEDIAN, OTSU_COLOR, ROAD_LEAVES, SMALL_LEAVES, background_threshold,
+    dark_surface_marks, fine_leaf_regions, foreground_mask, road_leaf_mask, select_channel,
+    small_leaf_mask, smooth,
 )
 
 OPEN_CLOSE = "열기 + 닫기"
@@ -74,6 +75,8 @@ class CountingResult:
     edge_refinement: EdgeRefinement | None = None
     watershed: WatershedTrace | None = None
     effective_min_area: int = DEFAULT_MIN_AREA
+    background: np.ndarray | None = None
+    recovered: np.ndarray | None = None
 
 
 def clean_mask(binary, operation=OPEN_CLOSE, size=3):
@@ -254,10 +257,27 @@ def count_objects(
         if small is not None:
             thresholded = small
             filtered = smooth(plane, blur, leaf_blur)
+    cleaned = labels = None
+    original_method = thresholded.method
     if mode == AUTO and channel == AUTO_CHANNEL and thresholded.method not in (ROAD_LEAVES, SMALL_LEAVES):
         marks = dark_surface_marks(filtered, sensitivity, min_area, automatic=True)
         if marks is not None:
             thresholded = marks
+        else:
+            base_cleaned = clean_mask(thresholded.mask, morphology, morph_size)
+            base_labels = connected_regions(base_cleaned, min_area, connectivity)
+            corrected = background_threshold(
+                filtered_rgb, sensitivity, baseline=thresholded, accepted=base_labels, min_area=min_area,
+                connectivity=connectivity,
+            )
+            if corrected is None:
+                cleaned, labels = base_cleaned, base_labels
+            else:
+                thresholded = corrected
+                if corrected.recovered is not None:
+                    # Existing objects already passed the requested morphology and size filter.
+                    recovered = clean_mask(corrected.recovered, morphology, morph_size)
+                    cleaned = cv2.bitwise_or((base_labels > 0).astype(np.uint8) * 255, recovered)
 
     small_leaves = thresholded.method == SMALL_LEAVES
     dense_leaves = thresholded.method in (ROAD_LEAVES, SMALL_LEAVES)
@@ -267,17 +287,20 @@ def count_objects(
             min_area = max(8, round(DEFAULT_MIN_AREA * (max(gray.shape) / MAX_SIDE) ** 2))
         if morphology == OPEN_CLOSE and morph_size == 3:
             morphology = NO_MORPH
-    cleaned = clean_mask(thresholded.mask, morphology, morph_size)
-    labels = connected_regions(cleaned, min_area, connectivity, keep_border=dense_leaves)
+    if cleaned is None:
+        cleaned = clean_mask(thresholded.mask, morphology, morph_size)
+    if labels is None:
+        labels = connected_regions(cleaned, min_area, connectivity, keep_border=dense_leaves)
 
+    detail_method = original_method if thresholded.recovered is not None else thresholded.method
     fine_details = None
     if (
         mode in (AUTO, LEAVES) and channel == AUTO_CHANNEL
-        and thresholded.method in (COLOR, LEAF_COMBINED)
+        and detail_method in (COLOR, LEAF_COMBINED)
         and blur == MEDIAN and filter_size >= 5 and morphology == OPEN_CLOSE and morph_size == 3
     ):
         details = fine_leaf_regions(
-            rgb, gray, labels > 0, thresholded.method, sensitivity, min_area, connectivity,
+            rgb, gray, labels > 0, detail_method, sensitivity, min_area, connectivity,
             filtered=filtered, local_size=local_size,
         )
         if details is not None:
@@ -334,11 +357,11 @@ def count_objects(
             separated = split_at_visible_seams(objects, gray, min_area, connectivity=connectivity, trace=trace)
             if not np.array_equal(objects, separated):
                 selected, objects = MARKER_WATERSHED, separated
-        if count_method in (AUTO, MARKER_WATERSHED) and thresholded.method in (COLOR, LEAF_COMBINED):
+        if count_method in (AUTO, MARKER_WATERSHED) and detail_method in (COLOR, LEAF_COMBINED):
             separated = split_by_leaf_tone(objects, rgb, min_area, connectivity=connectivity, trace=trace)
             if not np.array_equal(objects, separated):
                 selected, objects = TONE_WATERSHED, separated
-        automatic_edges = count_method == AUTO and mode == AUTO and thresholded.method == OTSU_COLOR
+        automatic_edges = count_method == AUTO and mode == AUTO and detail_method == OTSU_COLOR
         if automatic_edges or mode == LOW_CONTRAST:
             refinement = refine_small_objects(gray, objects, min_area, automatic=automatic_edges)
             if refinement is not None:
@@ -374,4 +397,5 @@ def count_objects(
         numbered, tuple(measurements),
         fine_details, refinement, trace if trace is not None and trace.markers.any() else None,
         effective_min_area=min_area,
+        background=thresholded.background, recovered=thresholded.recovered,
     )

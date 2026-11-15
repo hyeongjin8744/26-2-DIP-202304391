@@ -32,7 +32,10 @@ from segmentation import (
 def read_image(uploaded, max_side=MAX_SIDE):
     """Read the upload in the same orientation and size used for processing."""
     with Image.open(uploaded) as source:
-        source.thumbnail((max_side, max_side))
+        resampling = (
+            Image.Resampling.BILINEAR if source.mode.startswith("I;16") else Image.Resampling.BICUBIC
+        )
+        source.thumbnail((max_side, max_side), resampling)
         image = ImageOps.exif_transpose(source)
         if image.mode.startswith("I;16"):
             gray = (np.asarray(image, dtype=np.uint16) // 257).astype(np.uint8)
@@ -189,15 +192,19 @@ def show_process(result):
         (f"입력 채널 · {result.channel_name}", result.channel),
         ("노이즈 필터 후", result.filtered),
     ]
+    if result.background is not None:
+        stages.append(("추정한 배경의 밝기와 색", result.background))
     if result.score is not None:
         stages.append((result.score_name, result.score))
     binary_caption = "이진 마스크"
-    if result.threshold is not None:
+    if result.threshold is not None and result.recovered is None and result.method != DARK_SURFACE_MARKS:
         binary_caption += f" · 임계값 {result.threshold}"
     label_caption = (
         "형상 검출 전 연결 성분" if result.counting_method in (CIRCLES, RODS) else "최종 라벨"
     )
     stages.extend(((binary_caption, result.binary), ("형태학 연산 후", result.cleaned)))
+    if result.recovered is not None:
+        stages.append(("배경 보정으로 추가한 물체 후보", result.recovered))
     if result.fine_details is not None:
         stages.append(("추가로 검출한 얇은 낙엽과 작은 조각", result.fine_details))
     if result.watershed is not None:
@@ -253,7 +260,8 @@ st.set_page_config(page_title="HW#6 Object Counting", layout="wide")
 st.title("HW#6 Object Counting")
 st.caption("전자공학과 4학년 박형진")
 
-uploaded = st.file_uploader("물체를 셀 사진을 올려주세요", type=["jpg", "jpeg", "png"])
+uploaded = st.file_uploader("물체를 셀 사진을 올려주세요",
+                            type=["jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp"])
 
 if uploaded is not None:
     with st.sidebar:
@@ -265,11 +273,12 @@ if uploaded is not None:
     try:
         image = read_image(uploaded, max_side)
     except (OSError, ValueError, Image.DecompressionBombError):
-        st.error("사진을 열 수 없습니다. JPG 또는 PNG 파일을 다시 올려주세요.")
+        st.error("사진을 열 수 없습니다. 이미지 파일을 확인하고 다시 올려주세요.")
         st.stop()
 
     options = show_settings(image)
-    result = count_objects(np.asarray(image), max_side=max_side, **options)
+    with st.spinner("물체를 분석하는 중…"):
+        result = count_objects(np.asarray(image), max_side=max_side, **options)
     st.metric("검출된 물체", f"{result.count}개")
     st.caption(f"이진화 · {result.method}  |  계수 · {result.counting_method}")
     if result.method == SMALL_LEAVES:

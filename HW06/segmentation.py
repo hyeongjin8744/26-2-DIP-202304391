@@ -6,6 +6,10 @@ import cv2
 import numpy as np
 from scipy.ndimage import binary_fill_holes, uniform_filter1d
 
+from background_model import (
+    estimate_background, estimate_local_background, improve_foreground, is_broad_illumination,
+)
+
 
 AUTO = "자동"
 BRIGHT = "밝은 물체 (Otsu)"
@@ -13,6 +17,9 @@ DARK = "어두운 물체 (Otsu)"
 COLOR = "배경과 색이 다른 물체"
 OTSU_COLOR = "Otsu + 배경색 차이"
 LOCAL = "조명이 고르지 않은 사진 (지역 임계값)"
+BACKGROUND = "배경 밝기·색 보정"
+BACKGROUND_RECOVERY = "기본 분할 + 희미한 물체 보완"
+LOCAL_BACKGROUND = "주변 밝기 보정"
 MANUAL = "고정 임계값"
 TOPHAT = "White top-hat (밝은 물체)"
 LEAVES = "낙엽 (밝기·색 차이)"
@@ -22,14 +29,14 @@ DARK_SURFACE_MARKS = "어두운 바탕 위 밝은 무늬"
 LOW_CONTRAST = "작은 물체 (낮은 대비·경계)"
 LEAF_COMBINED = "배경색 + White top-hat"
 HW5 = "HW#5 기준 (밝기 110)"
-MODES = (AUTO, LEAVES, ROAD_LEAVES, DARK_SURFACE_MARKS, LOW_CONTRAST,
+MODES = (AUTO, BACKGROUND, LEAVES, ROAD_LEAVES, DARK_SURFACE_MARKS, LOW_CONTRAST,
          BRIGHT, DARK, MANUAL, LOCAL, TOPHAT, COLOR, HW5)
 
 AUTO_CHANNEL = "자동 선택"
 GRAY = "회색조"
 CHANNELS = (AUTO_CHANNEL, GRAY, "RGB R", "RGB G", "RGB B",
             "HSV S", "HSV V", "Lab L", "Lab a", "Lab b")
-FIXED_CHANNEL_MODES = (COLOR, LEAVES, ROAD_LEAVES, DARK_SURFACE_MARKS, LOW_CONTRAST, HW5)
+FIXED_CHANNEL_MODES = (BACKGROUND, COLOR, LEAVES, ROAD_LEAVES, DARK_SURFACE_MARKS, LOW_CONTRAST, HW5)
 
 MEDIAN = "중간값 블러"
 GAUSSIAN = "가우시안 블러"
@@ -50,6 +57,8 @@ class ThresholdResult:
     cutoff: int | None = None
     score: np.ndarray | None = None
     score_label: str = ""
+    background: np.ndarray | None = None
+    recovered: np.ndarray | None = None
 
 
 def select_channel(rgb, gray, name):
@@ -79,6 +88,44 @@ def otsu_threshold(plane):
 def binary_threshold(plane, cutoff, *, dark=False):
     flag = cv2.THRESH_BINARY_INV if dark else cv2.THRESH_BINARY
     return cv2.threshold(plane, cutoff, 255, flag)[1]
+
+
+def background_threshold(rgb, sensitivity, *, baseline=None, accepted=None, min_area=35, connectivity=4):
+    """Use a modeled background directly, or check it against the automatic mask."""
+    grayscale_baseline = baseline is not None and baseline.method in (BRIGHT, DARK)
+    model = estimate_background(
+        rgb, sensitivity, reject_noisy_border=baseline is not None and not grayscale_baseline,
+    )
+    rgb_distance = "추정 배경과의 RGB 거리"
+    if baseline is None:
+        if model is None:
+            return None
+        return ThresholdResult(binary_threshold(model.score, model.cutoff), BACKGROUND, model.cutoff,
+                               model.score, rgb_distance, model.image)
+    if model is not None:
+        improved = improve_foreground(
+            model, baseline.mask, accepted, min_area, connectivity,
+            sensitivity=sensitivity, allow_empty=grayscale_baseline,
+        )
+        if improved is not None:
+            mask, recovered, cutoff = improved
+            method = BACKGROUND_RECOVERY if recovered is not None else BACKGROUND
+            return ThresholdResult(mask, method, cutoff, model.score, rgb_distance, model.image, recovered)
+
+    if not grayscale_baseline or min(rgb.shape[:2]) < 12:
+        return None
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    if not is_broad_illumination(gray, baseline.mask):
+        return None
+    model = estimate_local_background(gray, sensitivity)
+    improved = improve_foreground(
+        model, baseline.mask, accepted, min_area, connectivity, allow_empty=True, local=True,
+    )
+    if improved is None:
+        return None
+    mask, _, cutoff = improved
+    return ThresholdResult(mask, LOCAL_BACKGROUND, cutoff, model.score,
+                           "추정 배경과의 국소 밝기 차이", model.image)
 
 
 def color_difference(lab, border):
@@ -341,8 +388,8 @@ def dark_surface_marks(plane, sensitivity, min_area, *, automatic):
     if automatic:
         frame = np.concatenate((plane[0], plane[-1], plane[:, 0], plane[:, -1]))
         # Auto requires a coherent near-black surface against a bright surround.
-        if (dark_high > min(85, cutoff - 24) or dark_high - dark_low > 48
-                or np.mean(frame > cutoff) < 0.80):
+        if (dark_high > 85 or dark_high - dark_low > 48
+                or np.mean(frame > cutoff) < 0.80 or np.median(frame) - dark_high < 48):
             return None
     enclosed = binary_fill_holes(surface)
     holes = enclosed & ~surface
@@ -372,6 +419,9 @@ def foreground_mask(
     fixed_threshold=110, polarity=AUTO, local_size=None, local_offset=8, min_area=35,
 ):
     """Build a binary mask and expose the score used for thresholding."""
+    if mode == BACKGROUND:
+        result = background_threshold(filtered_rgb, sensitivity)
+        return result if result is not None else ThresholdResult(np.zeros_like(plane), BACKGROUND)
     if mode == DARK_SURFACE_MARKS:
         return dark_surface_marks(plane, sensitivity, min_area, automatic=False)
     if mode == HW5:
